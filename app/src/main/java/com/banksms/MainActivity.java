@@ -22,6 +22,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import android.widget.Spinner;
+import android.widget.ProgressBar;
 import android.widget.ArrayAdapter;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -40,6 +41,7 @@ public class MainActivity extends Activity {
     private static final int BG = Color.rgb(244, 247, 244);
     private JSONArray banks;
     private LinearLayout page;
+    private int activeTab = 0;
     private final ArrayList<Message> messages = new ArrayList<>();
 
     static class Message { String sender, body, category, note; long id, date; boolean internal; SmsParser.Parsed parsed; }
@@ -70,7 +72,13 @@ public class MainActivity extends Activity {
         b.setTextColor(primary ? Color.WHITE : TEAL); b.setBackground(background(primary ? TEAL : Color.rgb(227, 241, 234), 15));
         b.setMinHeight(dp(52)); b.setOnClickListener(v -> action.run()); return b;
     }
-    private String money(Long amount) { return amount == null ? "نامشخص" : NumberFormat.getIntegerInstance(new Locale("fa")).format(amount) + " ریال"; }
+    private String money(Long amount) {
+        if (amount == null) return "نامشخص";
+        if (getPreferences(0).getBoolean("hide_amounts", false)) return "••••••";
+        boolean toman = getPreferences(0).getBoolean("show_toman", false);
+        NumberFormat format = NumberFormat.getNumberInstance(new Locale("fa")); format.setMaximumFractionDigits(toman ? 1 : 0);
+        return format.format(toman ? amount / 10.0 : amount.doubleValue()) + (toman ? " تومان" : " ریال");
+    }
     private void save() { getPreferences(0).edit().putString("banks", banks.toString()).apply(); }
     private Set<String> senders(JSONObject bank) {
         Set<String> values = new HashSet<>(); JSONArray list = bank.optJSONArray("senders");
@@ -105,12 +113,20 @@ public class MainActivity extends Activity {
     }
     private void refresh() { loadMessages(); dashboard(); }
     private void root() {
-        ScrollView scroll = new ScrollView(this); scroll.setFillViewport(true); scroll.setBackgroundColor(BG);
-        page = column(); pad(page, 20, 24, 20, 32); scroll.addView(page); setContentView(scroll);
+        LinearLayout shell = column(); shell.setBackgroundColor(BG);
+        ScrollView scroll = new ScrollView(this); scroll.setFillViewport(true);
+        page = column(); pad(page, 20, 24, 20, 32); scroll.addView(page);
+        shell.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        LinearLayout nav = new LinearLayout(this); nav.setLayoutDirection(View.LAYOUT_DIRECTION_RTL); nav.setBackgroundColor(Color.WHITE);
+        String[] names = {"خانه", "تراکنش‌ها", "گزارش‌ها", "حساب‌ها"};
+        for (int i = 0; i < names.length; i++) { final int tab = i; TextView item = label(names[i], 13, i == activeTab ? TEAL : MUTED, i == activeTab); item.setGravity(Gravity.CENTER); pad(item, 2, 16, 2, 16); item.setOnClickListener(v -> navigate(tab)); nav.addView(item, new LinearLayout.LayoutParams(0, -2, 1)); }
+        shell.addView(nav); setContentView(shell);
     }
+    private void navigate(int tab) { activeTab = tab; if (tab == 0) dashboard(); else if (tab == 1) transactions("", false); else if (tab == 2) monthlyReport(); else accounts(); }
     private void dashboard() {
-        root(); page.addView(label("حساب‌نما", 28, INK, true)); addSpace(page, 4);
-        page.addView(label("نمای کلی دارایی و گردش حساب‌ها", 14, MUTED, false)); addSpace(page, 22);
+        activeTab = 0; root(); page.addView(label("حساب‌نما", 28, INK, true)); addSpace(page, 4);
+        page.addView(label("نمای کلی دارایی و گردش حساب‌ها", 14, MUTED, false)); addSpace(page, 10);
+        page.addView(button("تنظیمات", false, () -> settings())); addSpace(page, 14);
         if (checkSelfPermission(Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) {
             LinearLayout permission = card(Color.WHITE); permission.addView(label("پیامک‌های بانکی را یک‌جا ببینید", 18, INK, true)); addSpace(permission, 8);
             permission.addView(label("برای انتخاب فرستنده‌ها و محاسبه گزارش، دسترسی خواندن پیامک لازم است.", 14, MUTED, false)); addSpace(permission, 16);
@@ -118,10 +134,12 @@ public class MainActivity extends Activity {
         }
         long total = 0, income = 0, expense = 0; int balances = 0;
         for (int i = 0; i < banks.length(); i++) { JSONObject b = banks.optJSONObject(i); if (b == null) continue; Summary s = summarize(b); income += s.in; expense += s.out; if (s.balance != null) { total += s.balance; balances++; } }
+        long[] currentMonth = totals(monthBounds(0)); income = currentMonth[0]; expense = currentMonth[1];
         LinearLayout hero = card(TEAL); hero.addView(label("جمع آخرین موجودی‌های شناسایی‌شده", 13, Color.rgb(193, 224, 212), false)); addSpace(hero, 8);
         hero.addView(label(balances == 0 ? "نامشخص" : money(total), 24, Color.WHITE, true)); addSpace(hero, 18);
-        hero.addView(label("واریز  " + money(income), 15, Color.WHITE, true)); addSpace(hero, 8); hero.addView(label("برداشت  " + money(expense), 15, Color.WHITE, true)); page.addView(hero);
-        addSpace(page, 12); page.addView(label("جمع گردش از پیامک‌های موجود محاسبه می‌شود.", 12, MUTED, false)); addSpace(page, 22);
+        hero.addView(label("واریز این ماه  " + money(income), 15, Color.WHITE, true)); addSpace(hero, 8); hero.addView(label("برداشت این ماه  " + money(expense), 15, Color.WHITE, true)); page.addView(hero);
+        addSpace(page, 12); page.addView(button(getPreferences(0).getBoolean("hide_amounts", false) ? "نمایش مبلغ‌ها" : "مخفی کردن مبلغ‌ها", false, () -> { getPreferences(0).edit().putBoolean("hide_amounts", !getPreferences(0).getBoolean("hide_amounts", false)).apply(); dashboard(); }));
+        addSpace(page, 12); page.addView(button("مشاهده پیامک‌های نیازمند بررسی", false, () -> transactions("", true))); addSpace(page, 22);
         page.addView(label("بانک‌های من", 19, INK, true)); addSpace(page, 12);
         if (banks.length() == 0) { LinearLayout empty = card(Color.WHITE); empty.addView(label("هنوز بانکی اضافه نشده است", 16, INK, true)); addSpace(empty, 7); empty.addView(label("بانک و فرستنده‌های پیامکی آن را انتخاب کنید.", 14, MUTED, false)); page.addView(empty); addSpace(page, 12); }
         for (int i = 0; i < banks.length(); i++) { JSONObject bank = banks.optJSONObject(i); if (bank == null) continue; final int index = i; Summary s = summarize(bank); LinearLayout item = card(Color.WHITE);
@@ -130,6 +148,38 @@ public class MainActivity extends Activity {
             item.addView(label(s.items.size() + " پیامک  ·  " + s.unknown + " بررسی‌نشده", 12, MUTED, false)); item.setOnClickListener(v -> bankDetails(index)); page.addView(item); addSpace(page, 12);
         }
         page.addView(button("گزارش ماهانه و بودجه", false, () -> monthlyReport())); addSpace(page, 10); page.addView(button("خروجی CSV تراکنش‌ها", false, () -> exportCsv())); addSpace(page, 10); page.addView(button("+  افزودن بانک", true, () -> editBank(-1))); addSpace(page, 10); page.addView(button("به‌روزرسانی پیامک‌ها", false, () -> refresh()));
+    }
+    private void settings() {
+        root(); page.addView(label("تنظیمات", 24, INK, true)); addSpace(page, 15);
+        boolean toman = getPreferences(0).getBoolean("show_toman", false);
+        page.addView(button("واحد نمایش: " + (toman ? "تومان" : "ریال"), false, () -> { getPreferences(0).edit().putBoolean("show_toman", !toman).apply(); settings(); }));
+        addSpace(page, 10); page.addView(button("خروجی CSV", false, () -> exportCsv()));
+        addSpace(page, 12); page.addView(label("پیامک‌ها و تنظیمات روی گوشی پردازش می‌شوند.", 14, MUTED, false));
+    }
+    private void accounts() {
+        activeTab = 3; root(); page.addView(label("بانک‌ها و حساب‌ها", 24, INK, true)); addSpace(page, 14);
+        if (banks.length() == 0) page.addView(label("بانکی اضافه نشده است.", 15, MUTED, false));
+        for (int i = 0; i < banks.length(); i++) { JSONObject bank = banks.optJSONObject(i); if (bank == null) continue; final int index = i; Summary summary = summarize(bank);
+            LinearLayout item = card(Color.WHITE); item.addView(label(bank.optString("name"), 17, INK, true)); addSpace(item, 8); item.addView(label("آخرین موجودی  " + money(summary.balance), 15, TEAL, true)); item.setOnClickListener(v -> bankDetails(index)); page.addView(item); addSpace(page, 10);
+        }
+        page.addView(button("+ افزودن بانک", true, () -> editBank(-1))); addSpace(page, 10); page.addView(button("به‌روزرسانی پیامک‌ها", false, () -> refresh()));
+    }
+    private void transactions(String query, boolean unknownOnly) {
+        activeTab = 1; root(); page.addView(label("تراکنش‌ها", 24, INK, true)); addSpace(page, 14);
+        EditText search = new EditText(this); search.setSingleLine(true); search.setHint("جست‌وجو در پیامک، دسته یا یادداشت"); search.setText(query); page.addView(search);
+        page.addView(button("جست‌وجو", false, () -> transactions(search.getText().toString().trim(), unknownOnly))); addSpace(page, 8);
+        page.addView(button(unknownOnly ? "نمایش همه تراکنش‌ها" : "فقط نیازمند بررسی", false, () -> transactions(query, !unknownOnly))); addSpace(page, 14);
+        int shown = 0; String lastDay = "";
+        android.icu.text.DateFormat day = new android.icu.text.SimpleDateFormat("yyyy/MM/dd", new android.icu.util.ULocale("fa_IR@calendar=persian"));
+        for (Message message : messages) { int bankIndex = -1; JSONObject bank = null;
+            for (int i = 0; i < banks.length(); i++) { JSONObject candidate = banks.optJSONObject(i); if (candidate != null && senders(candidate).contains(message.sender)) { bankIndex = i; bank = candidate; break; } }
+            if (bank == null || (unknownOnly && message.parsed.direction != 0) || (!query.isEmpty() && !(message.body.contains(query) || message.category.contains(query) || message.note.contains(query) || bank.optString("name").contains(query)))) continue;
+            String dayText = day.format(new java.util.Date(message.date)); if (!dayText.equals(lastDay)) { page.addView(label(dayText, 13, MUTED, true)); addSpace(page, 8); lastDay = dayText; }
+            final int index = bankIndex; LinearLayout item = card(Color.WHITE); String kind = message.internal ? "انتقال داخلی" : message.parsed.direction == 1 ? "واریز" : message.parsed.direction == -1 ? "برداشت" : "نیازمند بررسی";
+            item.addView(label(kind + (message.parsed.amount == null ? "" : "  ·  " + money(message.parsed.amount)), 16, TEAL, true)); addSpace(item, 7);
+            item.addView(label(bank.optString("name") + "  ·  " + message.category, 13, MUTED, false)); item.setOnClickListener(v -> editMessage(index, message)); page.addView(item); addSpace(page, 8); shown++;
+        }
+        if (shown == 0) page.addView(label("تراکنشی با این شرایط پیدا نشد.", 15, MUTED, false));
     }
     private void bankDetails(int index) { bankDetails(index, ""); }
     private void bankDetails(int index, String query) {
@@ -170,7 +220,7 @@ public class MainActivity extends Activity {
         return sums;
     }
     private void monthlyReport() {
-        root(); page.addView(button("‹  بازگشت", false, () -> dashboard())); addSpace(page, 18);
+        activeTab = 2; root(); page.addView(button("‹  بازگشت", false, () -> dashboard())); addSpace(page, 18);
         page.addView(label("گزارش ماه شمسی", 24, INK, true)); addSpace(page, 16);
         long[] current = totals(monthBounds(0)), previous = totals(monthBounds(-1));
         LinearLayout info = card(Color.WHITE);
@@ -179,6 +229,19 @@ public class MainActivity extends Activity {
         info.addView(label("ماه قبل\nواریز  " + money(previous[0]) + "\nبرداشت  " + money(previous[1]), 14, MUTED, false)); page.addView(info); addSpace(page, 12);
         long budget = getPreferences(0).getLong("monthly_budget", 0);
         page.addView(label(budget == 0 ? "بودجه ماهانه تعیین نشده است" : "بودجه ماهانه  " + money(budget) + "\n" + (current[1] >= budget ? "سقف بودجه تمام شده" : "باقی‌مانده  " + money(budget - current[1])), 15, INK, true));
+        if (budget > 0) { addSpace(page, 10); ProgressBar progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal); progress.setMax(100); progress.setProgress((int) Math.min(100, Math.round(100.0 * current[1] / budget))); page.addView(progress); }
+        addSpace(page, 18); page.addView(label("هزینه این ماه به تفکیک بانک", 17, INK, true)); addSpace(page, 8);
+        long[] bounds = monthBounds(0);
+        java.util.Map<String, Long> categories = new java.util.TreeMap<>();
+        for (int i = 0; i < banks.length(); i++) { JSONObject bank = banks.optJSONObject(i); if (bank == null) continue; long bankExpense = 0;
+            for (Message message : summarize(bank).items) { if (message.date < bounds[0] || message.date >= bounds[1] || message.internal || message.parsed.direction != -1 || message.parsed.amount == null) continue;
+                bankExpense += message.parsed.amount; Long before = categories.get(message.category); categories.put(message.category, (before == null ? 0 : before) + message.parsed.amount);
+            }
+            page.addView(label(bank.optString("name") + "  ·  " + money(bankExpense), 14, INK, false)); addSpace(page, 6);
+        }
+        addSpace(page, 10); page.addView(label("دسته‌های هزینه", 17, INK, true)); addSpace(page, 8);
+        if (categories.isEmpty()) page.addView(label("هزینه‌ای برای این ماه ثبت نشده است.", 14, MUTED, false));
+        for (java.util.Map.Entry<String, Long> category : categories.entrySet()) { page.addView(label(category.getKey() + "  ·  " + money(category.getValue()), 14, INK, false)); addSpace(page, 6); }
         addSpace(page, 12); page.addView(button("تنظیم بودجه ماهانه", false, () -> {
             EditText field = new EditText(this); field.setInputType(android.text.InputType.TYPE_CLASS_NUMBER); field.setHint("سقف بودجه به ریال، صفر برای حذف"); if (budget != 0) field.setText(String.valueOf(budget));
             AlertDialog dialog = new AlertDialog.Builder(this).setTitle("بودجه ماهانه").setView(field).setNegativeButton("انصراف", null).setPositiveButton("ذخیره", null).create();
