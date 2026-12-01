@@ -197,6 +197,7 @@ public class MainActivity extends Activity {
         activeTab = 1; root(); page.addView(label("تراکنش‌ها", 24, INK, true)); addSpace(page, 14);
         EditText search = new EditText(this); search.setSingleLine(true); search.setHint("جست‌وجو در پیامک، دسته یا یادداشت"); search.setText(query); page.addView(search);
         page.addView(button("جست‌وجو", false, () -> transactions(search.getText().toString().trim(), unknownOnly))); addSpace(page, 8);
+        page.addView(button("انتقال‌های احتمالی بین حساب‌ها", false, () -> transferSuggestions())); addSpace(page, 8);
         page.addView(button(unknownOnly ? "نمایش همه تراکنش‌ها" : "فقط نیازمند بررسی", false, () -> transactions(query, !unknownOnly))); addSpace(page, 14);
         int shown = 0; String lastDay = "";
         android.icu.text.DateFormat day = new android.icu.text.SimpleDateFormat("yyyy/MM/dd", new android.icu.util.ULocale("fa_IR@calendar=persian"));
@@ -209,6 +210,37 @@ public class MainActivity extends Activity {
             item.addView(label(bank.optString("name") + "  ·  " + message.category, 13, MUTED, false)); item.setOnClickListener(v -> editMessage(index, message)); page.addView(item); addSpace(page, 8); shown++;
         }
         if (shown == 0) page.addView(label("تراکنشی با این شرایط پیدا نشد.", 15, MUTED, false));
+    }
+    private int messageBankIndex(Message message) {
+        for (int i = 0; i < banks.length(); i++) { JSONObject bank = banks.optJSONObject(i); if (bank != null && senders(bank).contains(message.sender)) return i; }
+        return -1;
+    }
+    private void transferSuggestions() {
+        activeTab = 1; root(); page.addView(label("انتقال‌های احتمالی", 23, INK, true)); addSpace(page, 10);
+        page.addView(label("پیامک‌ها را بررسی کنید. تأیید شما هر دو تراکنش را از مجموع واریز و برداشت حذف می‌کند.", 14, MUTED, false)); addSpace(page, 14);
+        int count = 0;
+        for (Message debit : messages) {
+            int source = messageBankIndex(debit); if (source < 0 || debit.internal || debit.parsed.direction != -1 || debit.parsed.amount == null) continue;
+            for (Message credit : messages) {
+                if (credit.date < debit.date - 86400000L) break;
+                if (credit.date > debit.date + 86400000L) continue;
+                int destination = messageBankIndex(credit);
+                if (destination < 0 || destination == source || credit.internal || credit.parsed.direction != 1 || credit.parsed.amount == null || !debit.parsed.amount.equals(credit.parsed.amount) || Math.abs(debit.date - credit.date) > 86400000L) continue;
+                LinearLayout item = card(Color.WHITE); item.addView(label(money(debit.parsed.amount), 17, TEAL, true)); addSpace(item, 6);
+                item.addView(label(banks.optJSONObject(source).optString("name") + " ← " + banks.optJSONObject(destination).optString("name"), 14, INK, true)); addSpace(item, 6);
+                item.addView(label(debit.body + "\n\n" + credit.body, 13, MUTED, false)); addSpace(item, 10);
+                item.addView(button("تأیید انتقال داخلی", false, () -> new AlertDialog.Builder(this).setMessage("این دو تراکنش انتقال بین حساب‌های خودتان هستند؟").setNegativeButton("انصراف", null).setPositiveButton("تأیید", (dialog, which) -> {
+                    try { SharedPreferences.Editor edit = getPreferences(0).edit(); saveInternal(edit, debit); saveInternal(edit, credit); if (!edit.commit()) throw new java.io.IOException(); applyCorrection(debit); applyCorrection(credit); transferSuggestions(); } catch (Exception e) { Toast.makeText(this, "ثبت انتقال انجام نشد", Toast.LENGTH_LONG).show(); }
+                }).show())); page.addView(item); addSpace(page, 10); count++;
+                if (count >= 100) break;
+            }
+            if (count >= 100) break;
+        }
+        if (count == 0) page.addView(label("انتقال احتمالی پیدا نشد.", 15, MUTED, false));
+    }
+    private void saveInternal(SharedPreferences.Editor edit, Message message) throws Exception {
+        JSONObject correction = new JSONObject(); correction.put("amount", message.parsed.amount); correction.put("direction", message.parsed.direction); correction.put("internal", true); correction.put("category", message.category); correction.put("note", message.note);
+        edit.putString("correction_" + fingerprint(message), correction.toString()).remove("message_" + message.id);
     }
     private void bankDetails(int index) { bankDetails(index, ""); }
     private void bankDetails(int index, String query) {
