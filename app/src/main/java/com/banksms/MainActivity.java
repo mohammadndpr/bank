@@ -345,10 +345,25 @@ public class MainActivity extends Activity {
         StringBuilder text = new StringBuilder(); for (byte value : bytes) text.append(String.format(Locale.US, "%02x", value & 255)); return text.toString();
     }
     private void backupFile(boolean save) {
-        Intent intent = new Intent(save ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/json");
-        if (save) intent.putExtra(Intent.EXTRA_TITLE, "hesabnama-backup.json"); startActivityForResult(intent, save ? 45 : 46);
+        Intent intent = new Intent(save ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(save ? "application/octet-stream" : "*/*");
+        if (save) intent.putExtra(Intent.EXTRA_TITLE, "hesabnama-backup.hnb"); startActivityForResult(intent, save ? 45 : 46);
+    }
+    private void requestBackupPassword(boolean confirm, java.util.function.Consumer<char[]> callback) {
+        LinearLayout form = column(); pad(form, 20, 10, 20, 10);
+        EditText first = new EditText(this); first.setHint("رمز فایل پشتیبان"); first.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD); form.addView(first);
+        EditText second = new EditText(this); if (confirm) { second.setHint("تکرار رمز"); second.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD); form.addView(second); }
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(confirm ? "رمزگذاری پشتیبان" : "بازکردن پشتیبان").setView(form).setNegativeButton("انصراف", null).setPositiveButton("ادامه", null).create();
+        dialog.setOnShowListener(v -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(w -> {
+            String value = first.getText().toString();
+            if (value.isEmpty() || (confirm && value.length() < 8)) { first.setError(confirm ? "حداقل ۸ کاراکتر وارد کنید" : "رمز را وارد کنید"); return; }
+            if (confirm && !value.equals(second.getText().toString())) { second.setError("رمزها یکسان نیستند"); return; }
+            char[] password = value.toCharArray(); first.setText(""); second.setText(""); dialog.dismiss(); callback.accept(password);
+        })); dialog.show();
     }
     private void writeBackup(android.net.Uri uri) {
+        requestBackupPassword(true, password -> writeEncryptedBackup(uri, password));
+    }
+    private void writeEncryptedBackup(android.net.Uri uri, char[] password) {
         try {
             JSONObject backup = new JSONObject(); backup.put("version", 1); backup.put("banks", banks);
             backup.put("monthly_budget", getPreferences(0).getLong("monthly_budget", 0));
@@ -358,15 +373,24 @@ public class MainActivity extends Activity {
             for (java.util.Map.Entry<String, ?> entry : prefs.getAll().entrySet()) if (entry.getKey().startsWith("correction_")) corrections.put(entry.getKey().substring(11), new JSONObject((String) entry.getValue()));
             for (Message message : messages) { String saved = prefs.getString("message_" + message.id, ""); if (!saved.isEmpty() && !corrections.has(fingerprint(message))) corrections.put(fingerprint(message), new JSONObject(saved)); }
             backup.put("corrections", corrections);
-            try (OutputStream out = getContentResolver().openOutputStream(uri)) { if (out == null) throw new java.io.IOException(); out.write(backup.toString().getBytes(StandardCharsets.UTF_8)); }
-            Toast.makeText(this, "نسخه پشتیبان ذخیره شد", Toast.LENGTH_LONG).show();
+            try (OutputStream out = getContentResolver().openOutputStream(uri)) { if (out == null) throw new java.io.IOException(); out.write(BackupCrypto.encrypt(backup.toString().getBytes(StandardCharsets.UTF_8), password)); }
+            Toast.makeText(this, "نسخه پشتیبان رمزگذاری و ذخیره شد", Toast.LENGTH_LONG).show();
         } catch (Exception e) { Toast.makeText(this, "ذخیره نسخه پشتیبان انجام نشد", Toast.LENGTH_LONG).show(); }
+        finally { java.util.Arrays.fill(password, '\0'); }
     }
     private void readBackup(android.net.Uri uri) {
         try (InputStream input = getContentResolver().openInputStream(uri); ByteArrayOutputStream buffer = new ByteArrayOutputStream()) {
             if (input == null) throw new java.io.IOException(); byte[] chunk = new byte[8192]; int count;
             while ((count = input.read(chunk)) != -1) { if (buffer.size() + count > 10 * 1024 * 1024) throw new java.io.IOException(); buffer.write(chunk, 0, count); }
-            JSONObject backup = new JSONObject(new String(buffer.toByteArray(), StandardCharsets.UTF_8));
+            byte[] data = buffer.toByteArray();
+            if (BackupCrypto.isEncrypted(data)) {
+                requestBackupPassword(false, password -> { try { restoreBackup(BackupCrypto.decrypt(data, password)); } catch (Exception e) { Toast.makeText(this, "رمز اشتباه است یا فایل آسیب دیده است", Toast.LENGTH_LONG).show(); } finally { java.util.Arrays.fill(password, '\0'); } });
+            } else restoreBackup(data);
+        } catch (Exception e) { Toast.makeText(this, "فایل پشتیبان معتبر نیست", Toast.LENGTH_LONG).show(); }
+    }
+    private void restoreBackup(byte[] data) {
+        try {
+            JSONObject backup = new JSONObject(new String(data, StandardCharsets.UTF_8));
             if (backup.getInt("version") != 1) throw new IllegalArgumentException();
             JSONArray restoredBanks = backup.getJSONArray("banks"); JSONObject corrections = backup.getJSONObject("corrections");
             java.util.Iterator<String> correctionKeys = corrections.keys();
