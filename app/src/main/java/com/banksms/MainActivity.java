@@ -6,6 +6,10 @@ import android.app.AlertDialog;
 import android.content.pm.PackageManager;
 import android.content.Intent;
 import java.io.OutputStream;
+import java.io.InputStream;
+import java.io.ByteArrayOutputStream;
+import java.security.MessageDigest;
+import android.content.SharedPreferences;
 import java.nio.charset.StandardCharsets;
 import android.database.Cursor;
 import android.graphics.Color;
@@ -109,7 +113,30 @@ public class MainActivity extends Activity {
             else if (p.direction == -1) s.out += p.amount;
             else s.unknown++;
         }
+        JSONArray accounts = bank.optJSONArray("accounts");
+        if (accounts != null && accounts.length() > 0) {
+            long sum = 0; int found = 0;
+            for (int i = 0; i < accounts.length(); i++) { Long value = accountBalance(s.items, accounts, i); if (value != null) { sum += value; found++; } }
+            s.balance = found == 0 ? null : sum;
+        }
         return s;
+    }
+    private String normalizeIdentifier(String value) {
+        String fa = "۰۱۲۳۴۵۶۷۸۹", ar = "٠١٢٣٤٥٦٧٨٩";
+        for (int i = 0; i < 10; i++) { value = value.replace(fa.charAt(i), (char) ('0' + i)); value = value.replace(ar.charAt(i), (char) ('0' + i)); }
+        return value.replace(" ", "").replace("-", "");
+    }
+    private int matchedAccount(Message message, JSONArray accounts) {
+        String body = normalizeIdentifier(message.body); int match = -1;
+        for (int i = 0; i < accounts.length(); i++) { JSONObject account = accounts.optJSONObject(i); if (account == null) continue;
+            String marker = normalizeIdentifier(account.optString("marker", ""));
+            if (!marker.isEmpty() && body.contains(marker)) { if (match != -1) return -1; match = i; }
+        }
+        return match;
+    }
+    private Long accountBalance(ArrayList<Message> items, JSONArray accounts, int index) {
+        for (Message message : items) if (matchedAccount(message, accounts) == index && message.parsed.balance != null) return message.parsed.balance;
+        return null;
     }
     private void refresh() { loadMessages(); dashboard(); }
     private void root() {
@@ -154,6 +181,8 @@ public class MainActivity extends Activity {
         boolean toman = getPreferences(0).getBoolean("show_toman", false);
         page.addView(button("واحد نمایش: " + (toman ? "تومان" : "ریال"), false, () -> { getPreferences(0).edit().putBoolean("show_toman", !toman).apply(); settings(); }));
         addSpace(page, 10); page.addView(button("خروجی CSV", false, () -> exportCsv()));
+        addSpace(page, 10); page.addView(button("ذخیره نسخه پشتیبان", false, () -> backupFile(true)));
+        addSpace(page, 10); page.addView(button("بازیابی نسخه پشتیبان", false, () -> backupFile(false)));
         addSpace(page, 12); page.addView(label("پیامک‌ها و تنظیمات روی گوشی پردازش می‌شوند.", 14, MUTED, false));
     }
     private void accounts() {
@@ -186,6 +215,12 @@ public class MainActivity extends Activity {
         JSONObject bank = banks.optJSONObject(index); if (bank == null) return; Summary summary = summarize(bank); root();
         page.addView(button("‹  بازگشت", false, () -> dashboard())); addSpace(page, 18); page.addView(label(bank.optString("name"), 25, INK, true)); addSpace(page, 12);
         LinearLayout hero = card(TEAL); hero.addView(label("آخرین موجودی شناسایی‌شده", 13, Color.WHITE, false)); addSpace(hero, 8); hero.addView(label(money(summary.balance), 23, Color.WHITE, true)); page.addView(hero); addSpace(page, 12);
+        JSONArray accounts = bank.optJSONArray("accounts");
+        if (accounts != null && accounts.length() > 0) { addSpace(page, 12); page.addView(label("حساب‌های این بانک", 17, INK, true)); addSpace(page, 8);
+            for (int i = 0; i < accounts.length(); i++) { JSONObject account = accounts.optJSONObject(i); if (account != null) { page.addView(label(account.optString("name") + "  ·  " + money(accountBalance(summary.items, accounts, i)), 14, INK, false)); addSpace(page, 6); } }
+            page.addView(label("جمع فقط شامل حساب‌هایی است که موجودی آن‌ها شناسایی شده است.", 12, MUTED, false)); addSpace(page, 10);
+        }
+        page.addView(button("مدیریت حساب‌های بانک", false, () -> manageAccounts(index))); addSpace(page, 10);
         page.addView(button("ویرایش بانک و فرستنده‌ها", false, () -> editBank(index))); addSpace(page, 10);
         page.addView(button("حذف بانک", false, () -> new AlertDialog.Builder(this).setMessage("این بانک از فهرست حذف شود؟").setPositiveButton("حذف", (d, w) -> { banks.remove(index); save(); dashboard(); }).setNegativeButton("انصراف", null).show()));
         addSpace(page, 20);
@@ -254,7 +289,10 @@ public class MainActivity extends Activity {
     private String csv(String text) { return "\"" + text.replace("\"", "\"\"") + "\""; }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request != 44 || result != RESULT_OK || data == null || data.getData() == null) return;
+        if (result != RESULT_OK || data == null || data.getData() == null) return;
+        if (request == 45) { writeBackup(data.getData()); return; }
+        if (request == 46) { readBackup(data.getData()); return; }
+        if (request != 44) return;
         try (OutputStream out = getContentResolver().openOutputStream(data.getData())) {
             if (out == null) throw new java.io.IOException();
             StringBuilder rows = new StringBuilder("\ufeffبانک,تاریخ,فرستنده,نوع,مبلغ ریال,دسته,یادداشت,متن پیامک\r\n");
@@ -267,8 +305,59 @@ public class MainActivity extends Activity {
             out.write(rows.toString().getBytes(StandardCharsets.UTF_8)); Toast.makeText(this, "خروجی ذخیره شد", Toast.LENGTH_LONG).show();
         } catch (Exception e) { Toast.makeText(this, "ذخیره خروجی انجام نشد", Toast.LENGTH_LONG).show(); }
     }
+    private String fingerprint(Message m) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        digest.update(m.sender.getBytes(StandardCharsets.UTF_8)); digest.update((byte) 0);
+        digest.update(Long.toString(m.date).getBytes(StandardCharsets.UTF_8)); digest.update((byte) 0);
+        byte[] bytes = digest.digest(m.body.getBytes(StandardCharsets.UTF_8));
+        StringBuilder text = new StringBuilder(); for (byte value : bytes) text.append(String.format(Locale.US, "%02x", value & 255)); return text.toString();
+    }
+    private void backupFile(boolean save) {
+        Intent intent = new Intent(save ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/json");
+        if (save) intent.putExtra(Intent.EXTRA_TITLE, "hesabnama-backup.json"); startActivityForResult(intent, save ? 45 : 46);
+    }
+    private void writeBackup(android.net.Uri uri) {
+        try {
+            JSONObject backup = new JSONObject(); backup.put("version", 1); backup.put("banks", banks);
+            backup.put("monthly_budget", getPreferences(0).getLong("monthly_budget", 0));
+            backup.put("show_toman", getPreferences(0).getBoolean("show_toman", false));
+            JSONObject corrections = new JSONObject();
+            SharedPreferences prefs = getPreferences(0);
+            for (java.util.Map.Entry<String, ?> entry : prefs.getAll().entrySet()) if (entry.getKey().startsWith("correction_")) corrections.put(entry.getKey().substring(11), new JSONObject((String) entry.getValue()));
+            for (Message message : messages) { String saved = prefs.getString("message_" + message.id, ""); if (!saved.isEmpty() && !corrections.has(fingerprint(message))) corrections.put(fingerprint(message), new JSONObject(saved)); }
+            backup.put("corrections", corrections);
+            try (OutputStream out = getContentResolver().openOutputStream(uri)) { if (out == null) throw new java.io.IOException(); out.write(backup.toString().getBytes(StandardCharsets.UTF_8)); }
+            Toast.makeText(this, "نسخه پشتیبان ذخیره شد", Toast.LENGTH_LONG).show();
+        } catch (Exception e) { Toast.makeText(this, "ذخیره نسخه پشتیبان انجام نشد", Toast.LENGTH_LONG).show(); }
+    }
+    private void readBackup(android.net.Uri uri) {
+        try (InputStream input = getContentResolver().openInputStream(uri); ByteArrayOutputStream buffer = new ByteArrayOutputStream()) {
+            if (input == null) throw new java.io.IOException(); byte[] chunk = new byte[8192]; int count;
+            while ((count = input.read(chunk)) != -1) { if (buffer.size() + count > 10 * 1024 * 1024) throw new java.io.IOException(); buffer.write(chunk, 0, count); }
+            JSONObject backup = new JSONObject(new String(buffer.toByteArray(), StandardCharsets.UTF_8));
+            if (backup.getInt("version") != 1) throw new IllegalArgumentException();
+            JSONArray restoredBanks = backup.getJSONArray("banks"); JSONObject corrections = backup.getJSONObject("corrections");
+            java.util.Iterator<String> correctionKeys = corrections.keys();
+            while (correctionKeys.hasNext()) { String key = correctionKeys.next(); if (!key.matches("[0-9a-f]{64}")) throw new IllegalArgumentException(); JSONObject correction = corrections.getJSONObject(key); int direction = correction.optInt("direction", 0); if (direction < -1 || direction > 1 || (correction.has("amount") && correction.getLong("amount") < 0)) throw new IllegalArgumentException(); }
+            for (int i = 0; i < restoredBanks.length(); i++) { JSONObject bank = restoredBanks.getJSONObject(i); if (bank.optString("name").trim().isEmpty() || senders(bank).isEmpty()) throw new IllegalArgumentException(); }
+            new AlertDialog.Builder(this).setTitle("بازیابی نسخه پشتیبان").setMessage("بانک‌ها و اصلاحات فعلی با اطلاعات فایل جایگزین می‌شوند. ادامه می‌دهید؟").setNegativeButton("انصراف", null).setPositiveButton("بازیابی", (dialog, which) -> {
+                try {
+                    SharedPreferences prefs = getPreferences(0); SharedPreferences.Editor edit = prefs.edit();
+                    for (String key : prefs.getAll().keySet()) if (key.startsWith("message_") || key.startsWith("correction_")) edit.remove(key);
+                    java.util.Iterator<String> keys = corrections.keys(); while (keys.hasNext()) { String key = keys.next(); edit.putString("correction_" + key, corrections.getJSONObject(key).toString()); }
+                    int matched = 0;
+                    for (Message message : messages) if (corrections.has(fingerprint(message))) matched++;
+                    edit.putString("banks", restoredBanks.toString()); edit.putLong("monthly_budget", Math.max(0, backup.optLong("monthly_budget", 0))); edit.putBoolean("show_toman", backup.optBoolean("show_toman", false));
+                    if (!edit.commit()) throw new java.io.IOException(); banks = restoredBanks; refresh();
+                    Toast.makeText(this, "بازیابی شد؛ " + matched + " اصلاح با پیامک‌ها تطبیق یافت", Toast.LENGTH_LONG).show();
+                } catch (Exception e) { Toast.makeText(this, "بازیابی انجام نشد", Toast.LENGTH_LONG).show(); }
+            }).show();
+        } catch (Exception e) { Toast.makeText(this, "فایل پشتیبان معتبر نیست", Toast.LENGTH_LONG).show(); }
+    }
     private void applyCorrection(Message m) {
-        String data = getPreferences(0).getString("message_" + m.id, "");
+        String data = "";
+        try { data = getPreferences(0).getString("correction_" + fingerprint(m), ""); } catch (Exception ignored) { }
+        if (data.isEmpty()) data = getPreferences(0).getString("message_" + m.id, "");
         m.category = "دسته‌بندی نشده"; m.note = "";
         if (data.isEmpty()) return;
         try {
@@ -298,9 +387,30 @@ public class MainActivity extends Activity {
                 if (!value.isEmpty()) { long n = Long.parseLong(value); corrected.put("amount", n); }
                 corrected.put("direction", selected == 1 ? 1 : selected == 2 ? -1 : 0);
                 corrected.put("internal", selected == 3); corrected.put("category", category.getSelectedItem().toString()); corrected.put("note", note.getText().toString());
-                getPreferences(0).edit().putString("message_" + m.id, corrected.toString()).apply(); applyCorrection(m); dialog.dismiss(); bankDetails(index);
+                getPreferences(0).edit().putString("correction_" + fingerprint(m), corrected.toString()).remove("message_" + m.id).apply(); applyCorrection(m); dialog.dismiss(); bankDetails(index);
             } catch (Exception e) { amount.setError("مبلغ معتبر وارد کنید"); }
         })); dialog.show();
+    }
+    private void manageAccounts(int index) {
+        JSONObject bank = banks.optJSONObject(index); if (bank == null) return;
+        JSONArray accounts = bank.optJSONArray("accounts"); if (accounts == null) accounts = new JSONArray(); final JSONArray list = accounts;
+        root(); page.addView(button("‹ بازگشت", false, () -> bankDetails(index))); addSpace(page, 16); page.addView(label("حساب‌های " + bank.optString("name"), 22, INK, true)); addSpace(page, 8);
+        page.addView(label("برای هر حساب بخشی از شماره آن را که در پیامک آمده وارد کنید. شناسه‌ها باید متفاوت باشند.", 14, MUTED, false)); addSpace(page, 14);
+        for (int i = 0; i < list.length(); i++) { JSONObject account = list.optJSONObject(i); if (account == null) continue; final int position = i;
+            LinearLayout item = card(Color.WHITE); item.addView(label(account.optString("name") + "  ·  " + account.optString("marker"), 16, INK, true)); addSpace(item, 8);
+            item.addView(button("حذف حساب", false, () -> new AlertDialog.Builder(this).setMessage("این حساب از فهرست حذف شود؟").setNegativeButton("انصراف", null).setPositiveButton("حذف", (d, w) -> { list.remove(position); try { bank.put("accounts", list); save(); manageAccounts(index); } catch (Exception ignored) { } }).show())); page.addView(item); addSpace(page, 10);
+        }
+        page.addView(button("+ افزودن حساب", true, () -> {
+            LinearLayout form = column(); pad(form, 20, 10, 20, 10); EditText name = new EditText(this); name.setHint("نام حساب"); form.addView(name);
+            EditText marker = new EditText(this); marker.setHint("شناسه موجود در پیامک، مثلاً چهار رقم حساب"); form.addView(marker);
+            AlertDialog dialog = new AlertDialog.Builder(this).setTitle("افزودن حساب").setView(form).setNegativeButton("انصراف", null).setPositiveButton("ذخیره", null).create();
+            dialog.setOnShowListener(v -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(w -> {
+                String n = name.getText().toString().trim(), m = marker.getText().toString().trim(), normalized = normalizeIdentifier(m);
+                if (n.isEmpty() || normalized.length() < 4) { marker.setError("نام و شناسه حداقل چهار کاراکتری لازم است"); return; }
+                for (int i = 0; i < list.length(); i++) { JSONObject existing = list.optJSONObject(i); if (existing == null) continue; String other = normalizeIdentifier(existing.optString("marker")); if (other.contains(normalized) || normalized.contains(other)) { marker.setError("شناسه با حساب دیگری هم‌پوشانی دارد"); return; } }
+                try { JSONObject account = new JSONObject(); account.put("name", n); account.put("marker", m); list.put(account); bank.put("accounts", list); save(); dialog.dismiss(); manageAccounts(index); } catch (Exception ignored) { }
+            })); dialog.show();
+        }));
     }
     private void editBank(int index) {
         JSONObject old = index < 0 ? null : banks.optJSONObject(index); Set<String> selected = old == null ? new HashSet<>() : senders(old);
@@ -313,7 +423,7 @@ public class MainActivity extends Activity {
             new AlertDialog.Builder(this).setTitle("انتخاب یک یا چند فرستنده").setMultiChoiceItems(choices, checked, (dialog, which, isChecked) -> { if (isChecked) selected.add(choices[which]); else selected.remove(choices[which]); }).setPositiveButton("تأیید", (d, w) -> update.run()).show(); })); addSpace(page, 10); page.addView(chosen); addSpace(page, 20);
         page.addView(button("ذخیره بانک", true, () -> { String title = name.getText().toString().trim(); if (title.isEmpty() || selected.isEmpty()) { Toast.makeText(this, "نام بانک و حداقل یک فرستنده را انتخاب کنید", Toast.LENGTH_LONG).show(); return; }
             for (int i = 0; i < banks.length(); i++) { if (i == index) continue; JSONObject other = banks.optJSONObject(i); if (other == null) continue; for (String sender : senders(other)) if (selected.contains(sender)) { Toast.makeText(this, "فرستنده «" + sender + "» به بانک دیگری اختصاص دارد", Toast.LENGTH_LONG).show(); return; } }
-            try { JSONObject bank = new JSONObject(); bank.put("name", title); bank.put("senders", new JSONArray(selected)); if (index < 0) banks.put(bank); else banks.put(index, bank); save(); dashboard(); } catch (Exception e) { Toast.makeText(this, "ذخیره انجام نشد", Toast.LENGTH_SHORT).show(); }
+            try { JSONObject bank = new JSONObject(); bank.put("name", title); bank.put("senders", new JSONArray(selected)); if (old != null && old.has("accounts")) bank.put("accounts", old.getJSONArray("accounts")); if (index < 0) banks.put(bank); else banks.put(index, bank); save(); dashboard(); } catch (Exception e) { Toast.makeText(this, "ذخیره انجام نشد", Toast.LENGTH_SHORT).show(); }
         }));
     }
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) { super.onRequestPermissionsResult(request, permissions, results); refresh(); }
