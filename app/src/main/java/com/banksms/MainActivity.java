@@ -4,6 +4,9 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.pm.PackageManager;
+import android.content.Intent;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -12,13 +15,14 @@ import android.os.Bundle;
 import android.provider.Telephony;
 import android.view.Gravity;
 import android.view.View;
-import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.widget.Spinner;
+import android.widget.ArrayAdapter;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.text.NumberFormat;
@@ -38,7 +42,7 @@ public class MainActivity extends Activity {
     private LinearLayout page;
     private final ArrayList<Message> messages = new ArrayList<>();
 
-    static class Message { String sender, body; long date; SmsParser.Parsed parsed; }
+    static class Message { String sender, body, category, note; long id, date; boolean internal; SmsParser.Parsed parsed; }
     static class Summary { long in, out; Long balance; int unknown; ArrayList<Message> items = new ArrayList<>(); }
 
     @Override public void onCreate(Bundle state) {
@@ -77,12 +81,12 @@ public class MainActivity extends Activity {
     private void loadMessages() {
         messages.clear();
         if (checkSelfPermission(Manifest.permission.READ_SMS) != PackageManager.PERMISSION_GRANTED) return;
-        try (Cursor cursor = getContentResolver().query(Telephony.Sms.Inbox.CONTENT_URI, new String[]{"address", "body", "date"}, null, null, "date DESC")) {
+        try (Cursor cursor = getContentResolver().query(Telephony.Sms.Inbox.CONTENT_URI, new String[]{"address", "body", "date", "_id"}, null, null, "date DESC")) {
             if (cursor == null) return;
             while (cursor.moveToNext()) {
                 String sender = cursor.getString(0), body = cursor.getString(1);
                 if (sender == null || body == null) continue;
-                Message m = new Message(); m.sender = sender; m.body = body; m.date = cursor.getLong(2); m.parsed = SmsParser.parse(body); messages.add(m);
+                Message m = new Message(); m.sender = sender; m.body = body; m.date = cursor.getLong(2); m.id = cursor.getLong(3); m.parsed = SmsParser.parse(body); applyCorrection(m); messages.add(m);
             }
         } catch (SecurityException e) { Toast.makeText(this, "دسترسی به پیامک‌ها برقرار نیست", Toast.LENGTH_LONG).show(); }
     }
@@ -92,6 +96,7 @@ public class MainActivity extends Activity {
             if (!selected.contains(m.sender)) continue;
             s.items.add(m); SmsParser.Parsed p = m.parsed;
             if (s.balance == null && p.balance != null) s.balance = p.balance;
+            if (m.internal) continue;
             if (p.direction == 1) s.in += p.amount;
             else if (p.direction == -1) s.out += p.amount;
             else s.unknown++;
@@ -124,21 +129,115 @@ public class MainActivity extends Activity {
             item.addView(label("واریز  " + money(s.in) + "     برداشت  " + money(s.out), 13, MUTED, false)); addSpace(item, 8);
             item.addView(label(s.items.size() + " پیامک  ·  " + s.unknown + " بررسی‌نشده", 12, MUTED, false)); item.setOnClickListener(v -> bankDetails(index)); page.addView(item); addSpace(page, 12);
         }
-        page.addView(button("+  افزودن بانک", true, () -> editBank(-1))); addSpace(page, 10); page.addView(button("به‌روزرسانی پیامک‌ها", false, () -> refresh()));
+        page.addView(button("گزارش ماهانه و بودجه", false, () -> monthlyReport())); addSpace(page, 10); page.addView(button("خروجی CSV تراکنش‌ها", false, () -> exportCsv())); addSpace(page, 10); page.addView(button("+  افزودن بانک", true, () -> editBank(-1))); addSpace(page, 10); page.addView(button("به‌روزرسانی پیامک‌ها", false, () -> refresh()));
     }
-    private void bankDetails(int index) {
+    private void bankDetails(int index) { bankDetails(index, ""); }
+    private void bankDetails(int index, String query) {
         JSONObject bank = banks.optJSONObject(index); if (bank == null) return; Summary summary = summarize(bank); root();
         page.addView(button("‹  بازگشت", false, () -> dashboard())); addSpace(page, 18); page.addView(label(bank.optString("name"), 25, INK, true)); addSpace(page, 12);
         LinearLayout hero = card(TEAL); hero.addView(label("آخرین موجودی شناسایی‌شده", 13, Color.WHITE, false)); addSpace(hero, 8); hero.addView(label(money(summary.balance), 23, Color.WHITE, true)); page.addView(hero); addSpace(page, 12);
         page.addView(button("ویرایش بانک و فرستنده‌ها", false, () -> editBank(index))); addSpace(page, 10);
         page.addView(button("حذف بانک", false, () -> new AlertDialog.Builder(this).setMessage("این بانک از فهرست حذف شود؟").setPositiveButton("حذف", (d, w) -> { banks.remove(index); save(); dashboard(); }).setNegativeButton("انصراف", null).show()));
-        addSpace(page, 20); page.addView(label("پیامک‌های بانک", 18, INK, true)); addSpace(page, 10);
+        addSpace(page, 20);
+        EditText search = new EditText(this); search.setSingleLine(true); search.setHint("جست‌وجو در پیامک، دسته یا یادداشت"); search.setText(query); page.addView(search);
+        page.addView(button("جست‌وجو", false, () -> bankDetails(index, search.getText().toString().trim()))); addSpace(page, 12);
+        page.addView(label("پیامک‌های بانک", 18, INK, true)); addSpace(page, 10);
         if (summary.items.isEmpty()) page.addView(label("پیامکی از فرستنده‌های انتخاب‌شده پیدا نشد.", 14, MUTED, false));
         SimpleDateFormat date = new SimpleDateFormat("yyyy/MM/dd  HH:mm", new Locale("fa"));
-        for (Message m : summary.items) { LinearLayout item = card(Color.WHITE); String kind = m.parsed.direction == 1 ? "واریز" : m.parsed.direction == -1 ? "برداشت" : "نیازمند بررسی";
+        for (Message m : summary.items) { if (!query.isEmpty() && !(m.body.contains(query) || m.sender.contains(query) || m.category.contains(query) || m.note.contains(query))) continue; LinearLayout item = card(Color.WHITE); String kind = m.internal ? "انتقال داخلی" : m.parsed.direction == 1 ? "واریز" : m.parsed.direction == -1 ? "برداشت" : "نیازمند بررسی";
             item.addView(label(kind + (m.parsed.amount == null ? "" : "  ·  " + money(m.parsed.amount)), 15, m.parsed.direction == 0 ? MUTED : TEAL, true)); addSpace(item, 7);
-            item.addView(label(m.sender + "  ·  " + date.format(m.date), 12, MUTED, false)); addSpace(item, 8); item.addView(label(m.body, 13, INK, false)); page.addView(item); addSpace(page, 9);
+            item.addView(label(m.sender + "  ·  " + date.format(m.date) + "  ·  " + m.category, 12, MUTED, false)); addSpace(item, 8); item.addView(label(m.body, 13, INK, false)); if (!m.note.isEmpty()) { addSpace(item, 6); item.addView(label(m.note, 13, MUTED, false)); } item.setOnClickListener(v -> editMessage(index, m)); page.addView(item); addSpace(page, 9);
         }
+    }
+    private long[] monthBounds(int offset) {
+        android.icu.util.Calendar calendar = android.icu.util.Calendar.getInstance(new android.icu.util.ULocale("fa_IR@calendar=persian"));
+        calendar.set(android.icu.util.Calendar.DAY_OF_MONTH, 1);
+        calendar.set(android.icu.util.Calendar.HOUR_OF_DAY, 0); calendar.set(android.icu.util.Calendar.MINUTE, 0);
+        calendar.set(android.icu.util.Calendar.SECOND, 0); calendar.set(android.icu.util.Calendar.MILLISECOND, 0);
+        calendar.add(android.icu.util.Calendar.MONTH, offset); long start = calendar.getTimeInMillis();
+        calendar.add(android.icu.util.Calendar.MONTH, 1); return new long[]{start, calendar.getTimeInMillis()};
+    }
+    private long[] totals(long[] bounds) {
+        long[] sums = new long[2];
+        for (int i = 0; i < banks.length(); i++) {
+            JSONObject bank = banks.optJSONObject(i); if (bank == null) continue;
+            for (Message m : summarize(bank).items) {
+                if (m.date < bounds[0] || m.date >= bounds[1] || m.internal || m.parsed.amount == null) continue;
+                if (m.parsed.direction == 1) sums[0] += m.parsed.amount;
+                if (m.parsed.direction == -1) sums[1] += m.parsed.amount;
+            }
+        }
+        return sums;
+    }
+    private void monthlyReport() {
+        root(); page.addView(button("‹  بازگشت", false, () -> dashboard())); addSpace(page, 18);
+        page.addView(label("گزارش ماه شمسی", 24, INK, true)); addSpace(page, 16);
+        long[] current = totals(monthBounds(0)), previous = totals(monthBounds(-1));
+        LinearLayout info = card(Color.WHITE);
+        info.addView(label("این ماه", 18, INK, true)); addSpace(info, 8);
+        info.addView(label("واریز  " + money(current[0]) + "\nبرداشت  " + money(current[1]), 15, TEAL, true)); addSpace(info, 12);
+        info.addView(label("ماه قبل\nواریز  " + money(previous[0]) + "\nبرداشت  " + money(previous[1]), 14, MUTED, false)); page.addView(info); addSpace(page, 12);
+        long budget = getPreferences(0).getLong("monthly_budget", 0);
+        page.addView(label(budget == 0 ? "بودجه ماهانه تعیین نشده است" : "بودجه ماهانه  " + money(budget) + "\n" + (current[1] >= budget ? "سقف بودجه تمام شده" : "باقی‌مانده  " + money(budget - current[1])), 15, INK, true));
+        addSpace(page, 12); page.addView(button("تنظیم بودجه ماهانه", false, () -> {
+            EditText field = new EditText(this); field.setInputType(android.text.InputType.TYPE_CLASS_NUMBER); field.setHint("سقف بودجه به ریال، صفر برای حذف"); if (budget != 0) field.setText(String.valueOf(budget));
+            AlertDialog dialog = new AlertDialog.Builder(this).setTitle("بودجه ماهانه").setView(field).setNegativeButton("انصراف", null).setPositiveButton("ذخیره", null).create();
+            dialog.setOnShowListener(v -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(w -> { try { long value = Long.parseLong(field.getText().toString()); if (value < 0) throw new NumberFormatException(); getPreferences(0).edit().putLong("monthly_budget", value).apply(); dialog.dismiss(); monthlyReport(); } catch (NumberFormatException e) { field.setError("مبلغ معتبر وارد کنید"); } })); dialog.show();
+        }));
+    }
+    private void exportCsv() {
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("text/csv").putExtra(Intent.EXTRA_TITLE, "hesabnama.csv"); startActivityForResult(intent, 44);
+    }
+    private String csv(String text) { return "\"" + text.replace("\"", "\"\"") + "\""; }
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != 44 || result != RESULT_OK || data == null || data.getData() == null) return;
+        try (OutputStream out = getContentResolver().openOutputStream(data.getData())) {
+            if (out == null) throw new java.io.IOException();
+            StringBuilder rows = new StringBuilder("\ufeffبانک,تاریخ,فرستنده,نوع,مبلغ ریال,دسته,یادداشت,متن پیامک\r\n");
+            SimpleDateFormat date = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US);
+            for (int i = 0; i < banks.length(); i++) { JSONObject bank = banks.optJSONObject(i); if (bank == null) continue;
+                for (Message m : summarize(bank).items) { String kind = m.internal ? "انتقال داخلی" : m.parsed.direction == 1 ? "واریز" : m.parsed.direction == -1 ? "برداشت" : "نامشخص";
+                    rows.append(csv(bank.optString("name"))).append(',').append(csv(date.format(m.date))).append(',').append(csv(m.sender)).append(',').append(csv(kind)).append(',').append(m.parsed.amount == null ? "" : m.parsed.amount).append(',').append(csv(m.category)).append(',').append(csv(m.note)).append(',').append(csv(m.body)).append("\r\n");
+                }
+            }
+            out.write(rows.toString().getBytes(StandardCharsets.UTF_8)); Toast.makeText(this, "خروجی ذخیره شد", Toast.LENGTH_LONG).show();
+        } catch (Exception e) { Toast.makeText(this, "ذخیره خروجی انجام نشد", Toast.LENGTH_LONG).show(); }
+    }
+    private void applyCorrection(Message m) {
+        String data = getPreferences(0).getString("message_" + m.id, "");
+        m.category = "دسته‌بندی نشده"; m.note = "";
+        if (data.isEmpty()) return;
+        try {
+            JSONObject saved = new JSONObject(data);
+            m.category = saved.optString("category", m.category); m.note = saved.optString("note", "");
+            m.internal = saved.optBoolean("internal", false);
+            m.parsed.amount = saved.has("amount") ? saved.getLong("amount") : null; m.parsed.direction = saved.optInt("direction", 0);
+        } catch (Exception ignored) { }
+    }
+    private void editMessage(int index, Message m) {
+        LinearLayout form = column(); pad(form, 20, 10, 20, 10);
+        EditText amount = new EditText(this); amount.setHint("مبلغ به ریال"); amount.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        if (m.parsed.amount != null) amount.setText(String.valueOf(m.parsed.amount)); form.addView(amount);
+        String[] kinds = {"نامشخص", "واریز", "برداشت", "انتقال داخلی"}; Spinner kind = new Spinner(this);
+        kind.setAdapter(new ArrayAdapter<String>(this, android.R.layout.simple_spinner_dropdown_item, kinds));
+        kind.setSelection(m.internal ? 3 : m.parsed.direction == 1 ? 1 : m.parsed.direction == -1 ? 2 : 0); form.addView(kind);
+        String[] categories = {"دسته‌بندی نشده", "خوراک", "خرید", "حمل‌ونقل", "قبوض", "حقوق", "پس‌انداز", "سایر"}; Spinner category = new Spinner(this);
+        category.setAdapter(new ArrayAdapter<String>(this, android.R.layout.simple_spinner_dropdown_item, categories));
+        for (int i = 0; i < categories.length; i++) if (categories[i].equals(m.category)) category.setSelection(i);
+        form.addView(category); EditText note = new EditText(this); note.setHint("یادداشت"); note.setText(m.note); form.addView(note);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("اصلاح تراکنش").setView(form).setNegativeButton("انصراف", null).setPositiveButton("ذخیره", null).create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String value = amount.getText().toString().trim(); int selected = kind.getSelectedItemPosition();
+            if (value.isEmpty() && selected != 0) { amount.setError("مبلغ را وارد کنید"); return; }
+            try {
+                JSONObject corrected = new JSONObject();
+                if (!value.isEmpty()) { long n = Long.parseLong(value); corrected.put("amount", n); }
+                corrected.put("direction", selected == 1 ? 1 : selected == 2 ? -1 : 0);
+                corrected.put("internal", selected == 3); corrected.put("category", category.getSelectedItem().toString()); corrected.put("note", note.getText().toString());
+                getPreferences(0).edit().putString("message_" + m.id, corrected.toString()).apply(); applyCorrection(m); dialog.dismiss(); bankDetails(index);
+            } catch (Exception e) { amount.setError("مبلغ معتبر وارد کنید"); }
+        })); dialog.show();
     }
     private void editBank(int index) {
         JSONObject old = index < 0 ? null : banks.optJSONObject(index); Set<String> selected = old == null ? new HashSet<>() : senders(old);
